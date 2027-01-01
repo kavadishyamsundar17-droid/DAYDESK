@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DayDesk</title>
+<meta name="claude:search" content="A daily planner app for students. Add tasks and daily routines, track courses, internship applications and gym workouts, run a focus timer, and see the last seven days of study time. Tabbed layout with checklists and progress bars.">
+<style>
+:root{--bg:#f4f6f5;--card:#fff;--ink:#17211f;--mute:#61706c;--line:#dde4e2;--acc:#0f766e;--on:#fff;--bad:#b42318}
+@media (prefers-color-scheme:dark){:root{--bg:#101514;--card:#182020;--ink:#e6eeec;--mute:#93a5a0;--line:#2a3735;--acc:#2dd4bf;--on:#062522;--bad:#f97066}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:16px 14px 60px}h1{margin:0;font-size:24px}h2{font-size:15px;margin:0 0 10px}
+.mute{color:var(--mute);font-size:13px}
+nav{display:flex;gap:6px;overflow-x:auto;margin:14px 0}
+button,input,select{font:inherit;color:inherit;border:1px solid var(--line);background:var(--card);border-radius:8px;padding:7px 10px}
+button{cursor:pointer}button.pri,nav button[aria-current=true]{background:var(--acc);color:var(--on);border-color:var(--acc)}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+form{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}form .grow{flex:1 1 180px;min-width:0}
+.row{display:flex;align-items:center;gap:10px;padding:9px 0;border-top:1px solid var(--line)}
+.row>div{flex:1;min-width:0;overflow-wrap:anywhere}.row input[type=checkbox]{width:19px;height:19px;accent-color:var(--acc)}
+.done{text-decoration:line-through;color:var(--mute)}.late{color:var(--bad)}
+.x{border:0;background:none;color:var(--mute)}
+.bar{height:7px;background:var(--line);border-radius:4px;overflow:hidden;margin-top:5px}.bar i{display:block;height:100%;background:var(--acc)}
+#clock{font-size:40px;font-variant-numeric:tabular-nums;margin-right:auto}
+</style>
+</head>
+<body>
+<main>
+<h1>DayDesk</h1>
+<div class="mute" id="status">Loading your data…</div>
+<nav id="nav"></nav>
+<div id="view"></div>
+</main>
+<script>
+const TABS=["Today","Courses","Internships","Gym","Progress","Subjects"];
+const DEF=["Statistical Inference","Probability","DSA","Regression","Internship prep","BRAIN","Online course","Gym","Personal"];
+const KEY="daydesk",hot=window.claude&&window.claude.hot;
+let items={},tab="Today",ready=false,col=null,draft={},timer={end:0,left:1500,cat:"",len:25};
+const $=i=>document.getElementById(i);
+const el=(t,a={},...k)=>{const e=document.createElement(t);for(const[n,v]of Object.entries(a)){if(n.startsWith("on"))e[n]=v;else if(n in e)e[n]=v;else e.setAttribute(n,v)}e.append(...k.filter(x=>x!=null));return e};
+const day=(o=0)=>{const d=new Date();d.setDate(d.getDate()+o);return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")};
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+const of=t=>Object.entries(items).filter(([,v])=>v.type===t).map(([id,v])=>({...v,id})).sort((a,b)=>(a.at||0)-(b.at||0));
+const cats=()=>items.cats?.list||DEF;
+const localSave=()=>{try{localStorage.setItem(KEY,JSON.stringify(items))}catch(e){$("status").textContent="Storage is blocked: changes will be lost when you close this page."}};
+let queue=Promise.resolve();
+function write(id,val){
+ if(!ready)return;
+ if(val)items[id]=val;else delete items[id];
+ if(col){queue=queue.then(()=>val?col.doc(id).set(val):col.doc(id).delete()).catch(()=>{$("status").textContent="Last change did not save. Check your connection and try again."})}else localSave();
+ render();
+}
+const put=(o)=>{const{id,...v}=o;write(id||uid(),{at:Date.now(),...v})};
+const del=id=>el("button",{className:"x",textContent:"✕",title:"Delete",onclick:()=>write(id,null)});
+const inp=(id,ph,extra={})=>el("input",{id,placeholder:ph,value:draft[id]||"",oninput:e=>draft[id]=e.target.value,...extra});
+const sel=(id,list)=>{const s=el("select",{id,onchange:e=>draft[id]=e.target.value},...list.map(c=>el("option",{textContent:c,value:c})));if(list.includes(draft[id]))s.value=draft[id];return s};
+const form=(fn,...k)=>el("form",{onsubmit:e=>{e.preventDefault();if(ready)fn()}},...k,el("button",{className:"pri",textContent:"Add",disabled:!ready}));
+const card=(title,...k)=>el("section",{},el("h2",{textContent:title}),...k);
+const empty=t=>el("div",{className:"mute",textContent:t});
+const take=id=>{const v=($(id).value||"").trim();delete draft[id];return v};
+const check=(on,fn)=>el("input",{type:"checkbox",checked:on,onchange:fn});
+const row=(lead,title,sub,cls,...tail)=>el("div",{className:"row"},lead,el("div",{},el("div",{textContent:title,className:cls||""}),sub?el("div",{className:"mute",textContent:sub}):null),...tail);
+const streak=r=>{let n=0,i=r.days.includes(day())?0:-1;while(r.days.includes(day(i))){n++;i--}return n};
+
+const views={
+Today(){
+ const t=day();
+ const tasks=of("task").filter(x=>!x.done||x.done===t).sort((a,b)=>!!a.done-!!b.done||a.due.localeCompare(b.due)||a.pri-b.pri);
+ const rs=of("routine");
+ const total=tasks.length+rs.length,done=tasks.filter(x=>x.done).length+rs.filter(r=>r.days.includes(t)).length;
+ return[
+  card(`${done} of ${total} done today`,el("div",{className:"bar"},el("i",{style:`width:${total?done/total*100:0}%`}))),
+  card("Tasks",
+   form(()=>{const n=take("tn");if(n)put({type:"task",name:n,cat:$("tc").value,due:$("td").value||day(),pri:+$("tp").value[1],done:""})},
+    inp("tn","What needs doing?",{className:"grow"}),sel("tc",cats()),inp("td","",{type:"date",title:"Due date"}),sel("tp",["P1","P2","P3"])),
+   ...tasks.map(x=>row(check(!!x.done,()=>put({...x,done:x.done?"":day()})),x.name,`P${x.pri} · ${x.cat} · ${x.due===t?"today":x.due}`,x.done?"done":x.due<t?"late":"",del(x.id))),
+   tasks.length?null:empty("No tasks yet.")),
+  card("Daily routines",
+   form(()=>{const n=take("rn");if(n)put({type:"routine",name:n,days:[]})},inp("rn","e.g. 2 LeetCode problems",{className:"grow"})),
+   ...rs.map(r=>row(check(r.days.includes(t),()=>put({...r,days:r.days.includes(t)?r.days.filter(d=>d!==t):[...r.days,t].slice(-400)})),r.name,`Streak: ${streak(r)} day(s)`,"",del(r.id))),
+   rs.length?null:el("div",{},empty("Tap to add a starter routine:"),...["2 LeetCode problems","1 BRAIN alpha","1 hour revision","Gym","30 min online course"].map(n=>el("button",{textContent:"+ "+n,disabled:!ready,onclick:()=>put({type:"routine",name:n,days:[]})})))),
+  card("Focus timer",
+   el("div",{style:"display:flex;flex-wrap:wrap;gap:6px;align-items:center"},el("div",{id:"clock",textContent:fmt()}),
+    Object.assign(sel("fc",cats()),{disabled:!!timer.end}),
+    ...[25,50].map(m=>el("button",{textContent:m+"m",disabled:!!timer.end,onclick:()=>{timer.len=m;timer.left=m*60;render()}})),
+    el("button",{className:"pri",textContent:timer.end?"Pause":"Start",disabled:!ready,onclick:()=>{if(timer.end){timer.left=Math.max(0,Math.round((timer.end-Date.now())/1000));timer.end=0}else{timer.cat=$("fc").value;timer.end=Date.now()+timer.left*1000}render()}}),
+    el("button",{textContent:"Reset",onclick:()=>{timer.end=0;timer.left=timer.len*60;render()}})),
+   empty("A finished session is added to Progress."))];
+},
+Courses(){
+ return[card("Online courses",
+  form(()=>{const n=take("cn"),tot=+take("ct"),url=take("cl");if(n&&tot>0)put({type:"course",name:n,total:tot,n:0,url:url.startsWith("https://")?url:""})},inp("cn","Course name",{className:"grow"}),inp("cl","YouTube playlist or Udemy link (https://…)",{className:"grow",type:"url",pattern:"https://.*"}),inp("ct","Lectures",{type:"number",min:1})),
+  ...of("course").map(c=>el("div",{className:"row"},el("div",{},el("div",{textContent:c.name}),player(c),c.url&&c.url.startsWith("https://")?el("a",{href:c.url,target:"_blank",rel:"noopener",textContent:/youtu\.?be/.test(c.url)?"▶ Open on YouTube":/udemy\./.test(c.url)?"▶ Open on Udemy":"▶ Open course",style:"color:var(--acc)"}):null,el("div",{className:"mute",textContent:`${c.n}/${c.total} lectures`}),el("div",{className:"bar"},el("i",{style:`width:${c.n/c.total*100}%`}))),
+   el("button",{textContent:"−",onclick:()=>put({...c,n:Math.max(0,c.n-1)})}),el("button",{textContent:"+1",onclick:()=>put({...c,n:Math.min(c.total,c.n+1)})}),del(c.id))),
+  of("course").length?null:empty("Paste a link, enter the number of lectures, then tap +1 after each one."))];
+},
+Internships(){
+ const S=["To apply","Emailed / applied","Replied","Interview","Offer","Closed"];
+ return[card("Applications",
+  form(()=>{const n=take("in");if(n)put({type:"intern",name:n,note:take("io"),date:$("id").value,stage:S[0]});delete draft.id},
+   inp("in","Lab, professor or firm",{className:"grow"}),inp("io","Next step",{className:"grow"}),inp("id","",{type:"date",title:"Deadline or follow-up date"})),
+  ...of("intern").map(a=>{const s=sel("s"+a.id,S);s.value=a.stage;s.onchange=()=>put({...a,stage:s.value});return row(null,a.name,[a.note,a.date].filter(Boolean).join(" · "),a.date&&a.date<day()&&a.stage===S[0]?"late":"",s,del(a.id))}),
+  of("intern").length?null:empty("Nothing tracked yet.")),
+  card("Prep work",empty("Add prep items as tasks in Today with the category “Internship prep”."))];
+},
+Gym(){
+ const g=of("gym").sort((a,b)=>b.date.localeCompare(a.date)||b.at-a.at);
+ const week=new Set(g.filter(x=>x.date>=day(-6)).map(x=>x.date)).size;
+ return[card(`Workout log · ${week} day(s) in the last 7`,
+  form(()=>{const n=take("gn");if(n)put({type:"gym",name:n,sets:take("gs"),date:day()})},inp("gn","Exercise",{className:"grow"}),inp("gs","Sets × reps @ kg",{className:"grow"})),
+  ...g.slice(0,60).map(x=>row(null,x.name,[x.date,x.sets].filter(Boolean).join(" · "),"",del(x.id))),
+  g.length?null:empty("No workouts logged."))];
+},
+Progress(){
+ const days=[-6,-5,-4,-3,-2,-1,0].map(o=>day(o)),m=d=>items["f-"+d]?.mins||{};
+ const sum=d=>Object.values(m(d)).reduce((a,b)=>a+b,0),max=Math.max(60,...days.map(sum));
+ const by={};days.forEach(d=>Object.entries(m(d)).forEach(([c,v])=>by[c]=(by[c]||0)+v));
+ const line=(l,v,top)=>el("div",{className:"row"},el("div",{},el("div",{textContent:`${l} · ${v} min`}),el("div",{className:"bar"},el("i",{style:`width:${v/top*100}%`}))));
+ const top=Object.entries(by).sort((a,b)=>b[1]-a[1]);
+ return[card("Focus time, last 7 days",...days.map(d=>line(d,sum(d),max))),
+  card("By subject",...top.map(([c,v])=>line(c,v,top[0][1])),top.length?null:empty("Run the focus timer to see this."))];
+},
+Subjects(){
+ const save=l=>write("cats",{type:"cats",list:l});
+ return[card("Your subjects and categories",
+  form(()=>{const n=take("sn");if(n&&!cats().includes(n))save([...cats(),n])},inp("sn","New category",{className:"grow"})),
+  ...cats().map(c=>row(null,c,"","",el("button",{className:"x",textContent:"✕",title:"Delete",disabled:cats().length<2,onclick:()=>save(cats().filter(x=>x!==c))}))))];
+}};
+
+let open="";
+function player(c){
+ let list="";try{const u=new URL(c.url);if(/(^|\.)youtube\.com$/.test(u.hostname))list=u.searchParams.get("list")||""}catch(e){}
+ if(!/^[\w-]+$/.test(list))return null;
+ if(open!==c.id)return el("button",{textContent:"▶ Play here",style:"display:block;margin:6px 0",onclick:()=>{open=c.id;render()}});
+ return el("iframe",{src:"https://www.youtube-nocookie.com/embed/videoseries?list="+list,title:c.name,allow:"fullscreen; encrypted-media; picture-in-picture",referrerPolicy:"strict-origin-when-cross-origin",style:"width:100%;aspect-ratio:16/9;border:0;margin:6px 0"});
+}
+function fmt(){const s=timer.end?Math.max(0,Math.round((timer.end-Date.now())/1000)):timer.left;return String(Math.floor(s/60)).padStart(2,"0")+":"+String(s%60).padStart(2,"0")}
+function render(){
+ const f=document.activeElement?.id;
+ $("nav").replaceChildren(...TABS.map(t=>el("button",{textContent:t,"aria-current":String(t===tab),onclick:()=>{tab=t;render()}})));
+ $("view").replaceChildren(...views[tab]());
+ if(f&&$(f))$(f).focus();
+}
+setInterval(()=>{
+ if(!timer.end)return;
+ if(Date.now()>=timer.end){
+  timer.end=0;timer.left=timer.len*60;
+  const id="f-"+day(),cur=items[id]?.mins||{};
+  write(id,{type:"focus",at:Date.now(),mins:{...cur,[timer.cat]:(cur[timer.cat]||0)+timer.len}});
+ }else if($("clock"))$("clock").textContent=fmt();
+},500);
+
+function useLocal(){try{items=JSON.parse(localStorage.getItem(KEY))||{}}catch(e){}ready=true;$("status").textContent="Saved in this browser only.";render()}
+async function boot(){
+ render();
+ if(!window.claude?.use)return useLocal();
+ const slow=setTimeout(()=>{if(!ready)$("status").textContent="Still loading. Check your connection."},10000);
+ try{
+  const[db,user]=await Promise.all([claude.use("db"),claude.use("user")]);
+  const me=db&&user&&await user.id();
+  if(!me){clearTimeout(slow);return useLocal()}
+  col=db.collection("data/users/"+me);
+  col.onSnapshot(s=>{
+   if(s.metadata?.fromCache&&!s.docs.length)return;
+   clearTimeout(slow);ready=true;
+   items=Object.fromEntries(s.docs.map(d=>[d.id,d.data()]));
+   $("status").textContent=new Date().toDateString()+" · synced, private to you";
+   const a=document.activeElement;
+   if(!a||a.tagName!=="SELECT")render();
+  },()=>{$("status").textContent="Could not load your data. Reopen the page to retry."});
+ }catch(e){$("status").textContent="Could not load your data. Reopen the page to retry."}
+}
+const start=d=>{if(d.tab)tab=d.tab;if(d.draft)draft=d.draft;if(d.timer)timer=d.timer;boot()};
+hot?.snapshot?.(()=>({tab,draft,timer}));
+hot?.ready?hot.ready(start):start(hot?.data??{});
+</script>
+</body>
+</html>
